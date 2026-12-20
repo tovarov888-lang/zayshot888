@@ -741,40 +741,9 @@ function bootGame(){
 
 const _softBoxCache={};
 function makeSoftBoxGeo(w, h, d, r){
-  const minD=Math.min(Math.abs(w), Math.abs(h), Math.abs(d));
-  const rad=clamp(r!==undefined ? r : Math.min(minD*0.16, 0.22), 0.0018, minD*0.34);
-  const key=w.toFixed(3)+'_'+h.toFixed(3)+'_'+d.toFixed(3)+'_'+rad.toFixed(3);
+  const key=w.toFixed(3)+'_'+h.toFixed(3)+'_'+d.toFixed(3);
   if(_softBoxCache[key]) return _softBoxCache[key];
-  const geo=new THREE.BoxBufferGeometry(w, h, d, 3, 3, 3);
-  const pos=geo.attributes.position, norm=geo.attributes.normal, uv=geo.attributes.uv;
-  const hw=Math.max(0.0001, w*0.5-rad), hh=Math.max(0.0001, h*0.5-rad), hd=Math.max(0.0001, d*0.5-rad);
-  const epsX=w*0.49, epsY=h*0.49, epsZ=d*0.49;
-  for(let i=0;i<pos.count;i++){
-    let x=pos.getX(i), y=pos.getY(i), z=pos.getZ(i);
-    if(Math.abs(x)<epsX && Math.abs(x)>1e-6) x=Math.sign(x)*hw;
-    if(Math.abs(y)<epsY && Math.abs(y)>1e-6) y=Math.sign(y)*hh;
-    if(Math.abs(z)<epsZ && Math.abs(z)>1e-6) z=Math.sign(z)*hd;
-    const ix=clamp(x,-hw,hw), iy=clamp(y,-hh,hh), iz=clamp(z,-hd,hd);
-    let dx=x-ix, dy=y-iy, dz=z-iz;
-    const len=Math.hypot(dx,dy,dz);
-    if(len>1e-6){
-      dx/=len; dy/=len; dz/=len;
-      pos.setXYZ(i, ix+dx*rad, iy+dy*rad, iz+dz*rad);
-      norm.setXYZ(i, dx, dy, dz);
-    } else {
-      pos.setXYZ(i, x, y, z);
-    }
-    if(uv){
-      let u=uv.getX(i), v=uv.getY(i);
-      if(u>0.2 && u<0.45) u=0.08;
-      else if(u>0.55 && u<0.8) u=0.92;
-      if(v>0.2 && v<0.45) v=0.08;
-      else if(v>0.55 && v<0.8) v=0.92;
-      uv.setXY(i, u, v);
-    }
-  }
-  pos.needsUpdate=true; norm.needsUpdate=true;
-  if(uv) uv.needsUpdate=true;
+  const geo=new THREE.BoxBufferGeometry(w, h, d);
   _softBoxCache[key]=geo;
   return geo;
 }
@@ -6879,8 +6848,9 @@ function renderCCTVMonitorFeeds(){
   // Живые 3D-экраны на стене бункера (256x128 POT, без texImage2D и NPOT ошибок!)
   if(!cctvMonitors.length || !cctvCams.length || !renderer || gfxQuality==='ultra_low' || gfxQuality==='potato') return;
   if(P.pos.y > -1.0 && !cctvActive) return;
+  if(cctvConsolePos && Math.hypot(P.pos.x - cctvConsolePos.x, P.pos.z - cctvConsolePos.z) > 26) return;
   cctvFrame++;
-  if(cctvFrame % 5 !== 0) return;
+  if(cctvFrame % 14 !== 0) return;
   const monIdx = Math.floor(cctvFrame / 5) % cctvMonitors.length;
   const mon = cctvMonitors[monIdx];
   const camCfg = cctvCams[mon.camIdx % cctvCams.length];
@@ -7699,7 +7669,7 @@ function initScene(){
   scene=new THREE.Scene(); scene.background=new THREE.Color(0x6f6478); scene.fog=new THREE.FogExp2(0x837388,0);
   camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,0.1,760); scene.add(camera);
   try{ renderer=new THREE.WebGLRenderer({antialias:true,powerPreference:'high-performance'}); }catch(e){ renderer=new THREE.WebGLRenderer({antialias:false}); }
-  renderer.setSize(innerWidth,innerHeight); renderer.setPixelRatio(Math.min(devicePixelRatio||1,isTouch?1.5:2.0));
+  renderer.setSize(innerWidth,innerHeight); renderer.setPixelRatio(Math.min(devicePixelRatio||1,isTouch?1.15:1.5));
   renderer.shadowMap.enabled=true; renderer.shadowMap.type=isTouch?THREE.PCFShadowMap:THREE.PCFSoftShadowMap;
   renderer.physicallyCorrectLights=false;
   if(THREE.ACESFilmicToneMapping!==undefined){ renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.toneMappingExposure=1.14; }
@@ -11499,7 +11469,7 @@ function sendOnChannel(ch, str){
   try{
     if(ch.kind==='mqtt'){
       if(ch.ws && ch.ws.readyState===1) ch.ws.send(mqttPubPkt('zaytsy/v74/'+netRoom, str));
-    } else if(ch.kind==='ntfy_ws' || ch.kind==='ntfy_sse'){
+    } else if(ch.kind==='bc' && ch.bc){ try{ ch.bc.postMessage(str); }catch(_){} } else if(ch.kind==='ntfy_ws' || ch.kind==='ntfy_sse'){
       fetch('https://ntfy.sh/zaytsy_v74_'+netRoom, {method:'POST', mode:'no-cors', body:str}).catch(()=>{});
     }
   }catch(_){}
@@ -11728,14 +11698,16 @@ function openMqttChannel(chanId, url, seq, asHost, onReady, onFail){
       off=pos+rem;
 
       if(type===0x20){ // CONNACK
-        if(!ch.ready){
-          ch.ready=true;
+        if(!ch._connacked){
+          ch._connacked=true;
           try{ ws.send(mqttSubPkt('zaytsy/v74/'+netRoom)); }catch(_){}
           ch.ping=setInterval(()=>{
             if(seq===netSeq && ch.ws && ch.ws.readyState===1) try{ ch.ws.send(new Uint8Array([0xC0,0x00])); }catch(_){}
           }, 12000);
-          onReady(ch);
+          setTimeout(()=>{ if(seq===netSeq && !ch.ready && netChannels.get(chanId)===ch){ ch.ready=true; onReady(ch); } }, 180);
         }
+      } else if(type===0x90){ // SUBACK
+        if(!ch.ready){ ch.ready=true; onReady(ch); }
       } else if(type===0x30){ // PUBLISH
         if(body.length>=2){
           const tlen=(body[0]<<8)|body[1];
@@ -11866,13 +11838,22 @@ function startOnline(asHost, code){
 
   let started=false;
   let sseOpened=false;
-  let totalTried=MQTT_BROKERS.length + 1; // MQTT + ntfy_ws
+  let totalTried=MQTT_BROKERS.length + 2; // MQTT + ntfy_ws + ntfy_sse
   let failedCount=0;
+
+  // Локальный канал для мгновенного подключения на одном устройстве (2 вкладки)
+  if(typeof BroadcastChannel!=='undefined'){
+    try{
+      const bc=new BroadcastChannel('zaytsy_v74_'+netRoom);
+      const bch={id:'bc_local', kind:'bc', ws:null, es:null, bc, ready:true, hasPeer:false, ping:null, url:'local'};
+      netChannels.set('bc_local', bch);
+      bc.onmessage=ev=>{ if(seq===netSeq && ev.data){ try{ onData(JSON.parse(ev.data), 'bc_local'); }catch(_){} } };
+    }catch(_){}
+  }
 
   const tryOpenSse=()=>{
     if(sseOpened || seq!==netSeq) return;
     sseOpened=true;
-    totalTried++;
     openNtfySseChannel('ntfy_sse', seq, asHost, onChanReady, onChanFail);
   };
 
@@ -11920,23 +11901,25 @@ function startOnline(asHost, code){
     }
   };
 
-  // Запускаем ВСЕ серверы параллельно: порт 443 (без VPN) + глобальные MQTT (с VPN) + ntfy HTTPS/WS (443)
-  // Хост оставляет ВСЕ рабочие каналы открытыми как мост — поэтому игроки с VPN и без VPN видят друг друга!
+  // Запускаем ВСЕ серверы параллельно: MQTT (443/8084/8884/8081) + ntfy WS + ntfy HTTPS SSE (443)
+  // Хост держит все каналы открытыми как мост — игроки с VPN, без VPN и в разных сетях видят друг друга!
   MQTT_BROKERS.forEach((url, idx)=>{
     openMqttChannel('mqtt_'+idx, url, seq, asHost, onChanReady, onChanFail);
   });
   openNtfyWsChannel('ntfy_ws', seq, asHost, onChanReady, onChanFail);
+  tryOpenSse();
 
-  // Если через 2.5 сек ни один WebSocket не ответил (например, провайдер режет WS), подключаем чистый HTTPS SSE (порт 443)
-  netOpenTimer=setTimeout(()=>{
-    if(seq!==netSeq) return;
-    if(!started){
-      $('err').textContent='Подключение через резервный HTTPS-канал (порт 443)…';
-      tryOpenSse();
-    }
-  }, 2500);
+  // Если гость подключается — периодически повторяем join по всем активным каналам каждые 1.2с
+  if(!asHost){
+    const joinLoop=setInterval(()=>{
+      if(seq!==netSeq || running){ clearInterval(joinLoop); return; }
+      const pkt=JSON.stringify({t:'join', from:P.id, _s:P.id, _mid:nextMid(), n:$('nickInput').value.trim()||P.name, sk:P.skin, tm:P.team, dv:P.dev?1:0});
+      netChannels.forEach(ch=>{ if(ch.ready) sendOnChannel(ch, pkt); });
+    }, 1200);
+    netJoinTimers.push(joinLoop);
+  }
 
-  // Общий таймаут входа (7.5 сек — хватает и для медленного мобильного 4G, и для VPN)
+  // Общий таймаут входа (18 сек — надёжно даже при медленном мобильном интернете или VPN)
   connectTimer=setTimeout(()=>{
     if(seq!==netSeq || running) return;
     if(!started){
@@ -11945,7 +11928,7 @@ function startOnline(asHost, code){
       $('err').textContent='Комната '+netRoom+' не найдена. Проверь код у друга.';
     }
     destroyPeer(); if(!running) setMusicTrack('menu');
-  }, 7500);
+  }, 18000);
 }
 
 const joy={x:0,y:0};
@@ -12526,7 +12509,7 @@ function tick(){
   if(!inLobby && (tick._hudT=(tick._hudT||0)-dt)<=0){ tick._hudT=hudStep; updateHUD(); }
   if(renderer.shadowMap.enabled && !renderer.shadowMap.autoUpdate){
     _shadowFrame++;
-    const step=(gfxQuality==='med') ? (isTouch ? 4 : 3) : (isTouch ? 3 : 2);
+    const step=(gfxQuality==='med') ? (isTouch ? 10 : 8) : (isTouch ? 7 : 5);
     if(_shadowFrame % step === 0) renderer.shadowMap.needsUpdate = true;
   }
   if(muzzleLight && muzzleLight.intensity>0.01) muzzleLight.intensity=Math.max(0, muzzleLight.intensity - dt*42);
