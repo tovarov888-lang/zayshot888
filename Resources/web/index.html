@@ -1826,12 +1826,7 @@ function buildKnifeMesh(idx){
     envMapIntensity:2.5
   });
 
-  // Динамический источник блика для живых переливов на каждом ноже
-  const glintCol=k.accent||0x7dd3fc;
-  const glintLight=new THREE.PointLight(glintCol, 0.65, 1.5, 2.0);
-  glintLight.position.set(0.08, 0.08, -0.18);
-  g.add(glintLight);
-  anim.glintLight=glintLight;
+  anim.glintLight=null;
 
   if(k.style==='m9'){
     const ringPos=new THREE.Vector3(0, 0.064, 0.031);
@@ -5617,10 +5612,8 @@ function buildMechModel(teamNum=1){
   camLensGlass.scale.set(1,1,0.45); camLensGlass.position.set(0, 0.10, 0.43);
   const camLedRing=new THREE.Mesh(new THREE.TorusGeometry(0.21, 0.026, 8, 20), glowMat);
   camLedRing.position.set(0, 0.10, 0.41);
-  // Прожектор-фара на голове паука (активна когда пилот внутри!)
-  const headLight=new THREE.PointLight(isRed?0xffccbb:0xc8f4ff, 0, 26, 1.6);
-  headLight.position.set(0, 0.18, 1.8);
-  camHeadPivot.add(camNeckServo, camCube, camLensOuter, camLensGlass, camLedRing, headLight);
+  const headLight=null;
+  camHeadPivot.add(camNeckServo, camCube, camLensOuter, camLensGlass, camLedRing);
   chestGrp.add(camHeadPivot);
   torso.add(chestGrp);
 
@@ -5654,7 +5647,8 @@ function buildMechModel(teamNum=1){
   capsuleGrp.add(stickL, stickR);
 
   const pilotGrp=new THREE.Group();
-  pilotGrp.position.set(0, 0.24, -0.06);
+  pilotGrp.position.set(0, 0.26, -0.04);
+  pilotGrp.scale.setScalar(1.22);
   const pilotFurMat=new THREE.MeshStandardMaterial({color:0xf4f6fa, roughness:0.55});
   const pilotEarInMat=new THREE.MeshStandardMaterial({color:0xffa3be, roughness:0.6});
   const pilotBodyGrp=new THREE.Group();
@@ -5881,20 +5875,34 @@ function solveSpiderLegIK(leg, targetLocalInPelvis){
   leg.tibia.rotation.x = tibiaRx;
 }
 
-const _ikInvMat=new THREE.Matrix4(), _ikTmpV=new THREE.Vector3(), _ikRay=new THREE.Raycaster();
+const _ikInvMat=new THREE.Matrix4(), _ikTmpV=new THREE.Vector3(), _ikRay=new THREE.Raycaster(), _nearObsBuf=[];
+function getNearObstacles(pos, rad=10){
+  _nearObsBuf.length=0;
+  const px=pos.x, py=pos.y, pz=pos.z;
+  for(let i=0;i<obstacles.length;i++){
+    const o=obstacles[i], ud=o.userData;
+    if(ud && ud._br!==undefined){
+      const r=ud._br+rad, dx=ud._bx-px, dy=ud._by-py, dz=ud._bz-pz;
+      if(dx*dx+dy*dy+dz*dz<=r*r) _nearObsBuf.push(o);
+    } else {
+      _nearObsBuf.push(o);
+    }
+  }
+  return _nearObsBuf;
+}
 function projectFootToSurface(idealWorld, surfaceNormal){
   const origin = idealWorld.clone().addScaledVector(surfaceNormal, 2.0);
   const dir = surfaceNormal.clone().negate();
   _ikRay.set(origin, dir);
   _ikRay.near = 0.05; _ikRay.far = 4.2;
-  const hits = _ikRay.intersectObjects(obstacles, false);
+  const hits = _ikRay.intersectObjects(getNearObstacles(idealWorld, 5.5), false);
   if(hits.length) return hits[0].point.clone();
   return idealWorld.clone();
 }
 
 function applyMechPose(m, dt, moving=false, boost=false){
   updateMechBuildParts(m);
-  const targetStand=(P.mech===m || m.state==='returning') ? 1 : 0;
+  const targetStand=(P.mech===m || !!m.remotePilot || m.state==='returning') ? 1 : 0;
   m.standT += (targetStand - m.standT) * Math.min(dt*4.5, 1);
   if(Math.abs(m.standT - targetStand)<0.004) m.standT=targetStand;
   const s=m.standT;
@@ -5913,12 +5921,28 @@ function applyMechPose(m, dt, moving=false, boost=false){
     m.gripGlowMat.emissiveIntensity = m.wallAttached ? (1.45 + Math.sin(nowMs*0.012)*0.4) : 0.25;
   }
 
-  const hasPilot=(P.mech===m);
-  m.pilotGrp.visible = true;
-  m.pilotBodyGrp.visible = true;
-  m.pawL.visible = true;
-  m.pawR.visible = true;
-  m.glassMat.opacity = hasPilot ? 0.10 : 0.28;
+  const isLocalPilot=(P.mech===m);
+  const hasPilot=(isLocalPilot || !!m.remotePilot);
+  m.pilotGrp.visible = hasPilot;
+  m.pilotBodyGrp.visible = hasPilot;
+  m.pawL.visible = hasPilot;
+  m.pawR.visible = hasPilot;
+  if(m.remotePilot && !isLocalPilot){
+    const rsk=SKINS[(m.remotePilot.skin||0)%SKINS.length]||SKINS[0];
+    if(m._pilotSkin !== rsk.body){
+      m._pilotSkin = rsk.body;
+      m.pilotFurMat.color.setHex(rsk.body);
+      m.pilotEarInMat.color.setHex(rsk.earIn);
+    }
+  } else if(isLocalPilot){
+    const lsk=SKINS[P.skin%SKINS.length]||SKINS[0];
+    if(m._pilotSkin !== lsk.body){
+      m._pilotSkin = lsk.body;
+      m.pilotFurMat.color.setHex(lsk.body);
+      m.pilotEarInMat.color.setHex(lsk.earIn);
+    }
+  }
+  m.glassMat.opacity = hasPilot ? 0.14 : 0.28;
   // Фара-прожектор паука автоматически светит сильнее в подземке и на тёмных картах!
   if(m.headLight){
     const isUnderground = (m.pos.y < -2.0);
@@ -5936,8 +5960,10 @@ function applyMechPose(m, dt, moving=false, boost=false){
   const accelWorld = m.smoothVel.clone().sub(prevSmooth).divideScalar(safeDt);
   const speedNow = m.smoothVel.length();
 
-  if(hasPilot){
+  if(isLocalPilot){
     m.legYaw = lerpAngle(m.legYaw, P.yaw, Math.min(dt*8.0, 1));
+  } else if(m.remotePilot){
+    m.legYaw = lerpAngle(m.legYaw, m.remotePilot.mechYaw||0, Math.min(dt*10.0, 1));
   }
   orientSpiderToSurface(m, dt);
 
@@ -6049,7 +6075,7 @@ function applyMechPose(m, dt, moving=false, boost=false){
           }
         }
       }
-      if(justLanded && hasPilot){
+      if(justLanded && isLocalPilot){
         m.springVY -= boost ? 1.15 : 0.72;
         playMechStep(boost);
       }
@@ -6084,9 +6110,10 @@ function applyMechPose(m, dt, moving=false, boost=false){
     m.antennaPivot.rotation.x = -Math.min(0.28, speedNow*0.022) + Math.cos(nowMs*0.009)*0.04;
   }
 
-  const aimPitch = hasPilot ? clamp(-P.pitch*0.85, -0.82, 0.82) : 0;
+  const pilotPitch = isLocalPilot ? P.pitch : (m.remotePilot ? (m.remotePilot.mechPitch||0) : 0);
+  const aimPitch = hasPilot ? clamp(-pilotPitch*0.85, -0.82, 0.82) : 0;
   if(m.camHeadPivot){
-    m.camHeadPivot.rotation.x = hasPilot ? clamp(-P.pitch*0.65, -0.55, 0.55) : (0.15*crouch);
+    m.camHeadPivot.rotation.x = hasPilot ? clamp(-pilotPitch*0.65, -0.55, 0.55) : (0.15*crouch);
     m.camHeadPivot.rotation.y = hasPilot ? 0 : Math.sin(nowMs*0.0014)*0.35;
   }
 
@@ -6429,6 +6456,9 @@ function shootMech(){
       return;
     }
     createWebBridge(m.webPointA, hitPt, m.team);
+    if(mode!=='bots'){
+      broadcast({t:'webBridge', ax:+m.webPointA.x.toFixed(2), ay:+m.webPointA.y.toFixed(2), az:+m.webPointA.z.toFixed(2), bx:+hitPt.x.toFixed(2), by:+hitPt.y.toFixed(2), bz:+hitPt.z.toFixed(2), tm:m.team, from:P.id});
+    }
     clearMechWebPreview(m);
     playWebShoot(true);
     triggerCamShake(0.10, 0.14);
@@ -6539,7 +6569,19 @@ function updateMechs(dt){
       }
       m.g.position.copy(m.pos);
       applyMechPose(m, dt, false, false);
+    } else if(m.remotePilot && !m.remotePilot.dead){
+      const rp = m.remotePilot;
+      const distM = m.pos.distanceTo(rp.mechPos);
+      if(distM > 14){ m.pos.copy(rp.mechPos); if(m.legs) m.legs.forEach(l=>{ l.ikInit=false; l.stepping=false; }); }
+      else { m.pos.lerp(rp.mechPos, Math.min(dt*16, 1)); }
+      m.targetNormal.copy(rp.mechNormal);
+      m.wallAttached = !!rp.mechWall;
+      m.onGround = true;
+      m.yaw = rp.mechYaw || 0;
+      m.g.position.copy(m.pos);
+      applyMechPose(m, dt, distM > 0.04, false);
     } else if(P.mech !== m){
+      m.remotePilot = null;
       if(!m.wallAttached){
         const gY=getGroundY(m.pos.x, m.pos.z, m.pos.y);
         if(m.pos.y > gY+0.02){
@@ -6907,11 +6949,11 @@ function updateCCTVSystem(dt){
 
 function renderCCTVMonitorFeeds(){
   // Живые 3D-экраны на стене бункера (256x128 POT, без texImage2D и NPOT ошибок!)
-  if(!cctvMonitors.length || !cctvCams.length || !renderer || gfxQuality==='ultra_low' || gfxQuality==='potato') return;
+  if(!cctvMonitors.length || !cctvCams.length || !renderer || gfxQuality==='ultra_low' || gfxQuality==='potato' || gfxQuality==='low') return;
   if(P.pos.y > -1.0 && !cctvActive) return;
   if(cctvConsolePos && Math.hypot(P.pos.x - cctvConsolePos.x, P.pos.z - cctvConsolePos.z) > 26) return;
   cctvFrame++;
-  if(cctvFrame % 14 !== 0) return;
+  if(cctvFrame % 24 !== 0) return;
   const monIdx = Math.floor(cctvFrame / 5) % cctvMonitors.length;
   const mon = cctvMonitors[monIdx];
   const camCfg = cctvCams[mon.camIdx % cctvCams.length];
@@ -7188,17 +7230,10 @@ function buildUndergroundBunker(mapIdx=0){
       ug.add(bar);
     }
   }
-  if(gfxQuality !== 'ultra_low'){
-    const addUGLight = (col, inten, dist, x, y, z)=>{
-      const pl = new THREE.PointLight(col, inten, dist, 1.5);
-      pl.position.set(x, y, z); ug.add(pl);
-      ugLights.push({light:pl, baseCol:col, baseInt:inten});
-    };
-    addUGLight(0x38f9ff, 2.4, 48, 0, UY+5.8, 0);
-    addUGLight(0x4ade80, 1.45, 24, cxC, UY+3.6, czC+1.5);
-    addUGLight(0x4ade80, 1.45, 22, 20, UY+3.8, 0);
-    addUGLight(0xfacc15, 1.45, 22, -20, UY+3.8, 0);
-    [[-44,0],[44,0],[0,-44],[0,44]].forEach(([lx,lz])=>addUGLight(0xffcf88, 1.55, 42, lx, UY+5.5, lz));
+  if(gfxQuality === 'high'){
+    const pl = new THREE.PointLight(0x38f9ff, 2.0, 56, 1.4);
+    pl.position.set(0, UY+5.8, 0); ug.add(pl);
+    ugLights.push({light:pl, baseCol:0x38f9ff, baseInt:2.0});
   }
 
   // 10) 4 ШИРОКИХ, ЧИСТЫХ И БЕЗОПАСНЫХ ВХОДА-ПАНДУСА
@@ -7682,18 +7717,11 @@ function buildMap(mapIdx=0){
   addCenterFountain(mapIdx);
   addCenterUFO();
   spawnMechs();
-  // Динамические акцентные источники света на карте (фонтан + тёплые уличные фонари у центра)
-  if(gfxQuality !== 'low' && gfxQuality !== 'ultra_low'){
+  if(gfxQuality === 'high'){
     const fCol = mapIdx===3 ? 0x00e5ff : (mapIdx===5 ? 0xff5511 : 0x38bdf8);
-    const fLight = new THREE.PointLight(fCol, 1.35, 24, 1.8);
+    const fLight = new THREE.PointLight(fCol, 1.35, 26, 1.8);
     fLight.position.set(0, 4.6, 0);
     mapGroup.add(fLight);
-    const warmCol = mapIdx===3 ? 0xe879f9 : 0xffb866;
-    [[-6,30],[6,-30],[-24,6],[24,-6]].forEach(([lx,lz])=>{
-      const pl = new THREE.PointLight(warmCol, 1.05, 22, 1.9);
-      pl.position.set(lx, 5.2, lz);
-      mapGroup.add(pl);
-    });
   }
   try{ addWallGraffiti(); }catch(e){}
   try{ if(window._enhanceAllSceneMaterials) window._enhanceAllSceneMaterials(mapGroup); }catch(_){}
@@ -7722,6 +7750,16 @@ function buildMap(mapIdx=0){
         obj.matrixAutoUpdate=false;
       }
     });
+    const _tb=new THREE.Box3(), _ts=new THREE.Sphere();
+    for(let i=0;i<obstacles.length;i++){
+      const o=obstacles[i];
+      if(!o || !o.geometry) continue;
+      _tb.setFromObject(o);
+      if(!_tb.isEmpty()){
+        _tb.getBoundingSphere(_ts);
+        o.userData._bx=_ts.center.x; o.userData._by=_ts.center.y; o.userData._bz=_ts.center.z; o.userData._br=_ts.radius;
+      }
+    }
   }catch(_){}
   if(typeof cats!=='undefined' && cats.length){ cats.forEach(c=>{ if(!c.held){ const fp=findFreeCatPos(c.g.position.x, c.g.position.z, 14); c.g.position.copy(fp); c.sit=0; catPickTarget(c); } }); }
 }
@@ -7729,7 +7767,7 @@ function buildMap(mapIdx=0){
 function initScene(){
   scene=new THREE.Scene(); scene.background=new THREE.Color(0x6f6478); scene.fog=new THREE.FogExp2(0x837388,0);
   camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,0.1,760); scene.add(camera);
-  try{ renderer=new THREE.WebGLRenderer({antialias:true,powerPreference:'high-performance'}); }catch(e){ renderer=new THREE.WebGLRenderer({antialias:false}); }
+  try{ renderer=new THREE.WebGLRenderer({antialias:!isTouch,powerPreference:'high-performance'}); }catch(e){ renderer=new THREE.WebGLRenderer({antialias:false}); }
   renderer.setSize(innerWidth,innerHeight); renderer.setPixelRatio(Math.min(devicePixelRatio||1,isTouch?1.15:1.5));
   renderer.shadowMap.enabled=true; renderer.shadowMap.type=isTouch?THREE.PCFShadowMap:THREE.PCFSoftShadowMap;
   renderer.physicallyCorrectLights=false;
@@ -7743,7 +7781,7 @@ function initScene(){
 
   worldSun=new THREE.DirectionalLight(0xffb478,1.78); worldSun.position.set(74,28,-88);
   worldSun.castShadow=true;
-  worldSun.shadow.mapSize.setScalar(isTouch?2048:4096); worldSun.shadow.bias=-0.00025;
+  worldSun.shadow.mapSize.setScalar(isTouch?512:1024); worldSun.shadow.bias=-0.00025;
   worldSun.shadow.normalBias=0.024;
   Object.assign(worldSun.shadow.camera,{left:-196,right:196,top:196,bottom:-196,near:1,far:440});
   worldSun.shadow.camera.updateProjectionMatrix();
@@ -11496,7 +11534,7 @@ function exitToMenu(){
   remotes.forEach(r=>scene.remove(r.g)); remotes.clear(); bots.forEach(b=>scene.remove(b.g)); bots=[];
   grenades.forEach(g=>scene.remove(g.g)); grenades=[]; mines.forEach(m=>scene.remove(m.g)); mines=[];
   explosions.forEach(e=>scene.remove(e.m)); explosions=[]; poops.forEach(p=>scene.remove(p.g)); poops=[]; tracers.forEach(t=>scene.remove(t.l)); tracers=[]; shellCasings.forEach(s=>scene.remove(s.m)); shellCasings=[];
-  samMissiles.forEach(m=>scene.remove(m.g)); samMissiles=[]; ufoDebris.forEach(d=>scene.remove(d.m)); ufoDebris=[]; ufoFireParts.forEach(p=>scene.remove(p.m)); ufoFireParts=[]; bulletHoles.forEach(h=>{scene.remove(h); h.geometry.dispose();}); bulletHoles=[]; if(destructibles.some(d=>d.broken)) buildMap(selectedMap);
+  samMissiles.forEach(m=>scene.remove(m.g)); samMissiles=[]; mechRockets.forEach(r=>scene.remove(r.g)); mechRockets=[]; ufoDebris.forEach(d=>scene.remove(d.m)); ufoDebris=[]; ufoFireParts.forEach(p=>scene.remove(p.m)); ufoFireParts=[]; bulletHoles.forEach(h=>{scene.remove(h); h.geometry.dispose();}); bulletHoles=[]; clearAllWebBridges(); buildMap(selectedMap);
   deathAnims.forEach(d=>{scene.remove(d.g); d.mats.forEach(m=>m.dispose());}); deathAnims=[];
   killRings.forEach(r=>{scene.remove(r.m); r.m.geometry.dispose(); r.m.material.dispose();}); killRings=[];
   slashFX.forEach(s=>{scene.remove(s.m); s.m.geometry.dispose(); s.m.material.dispose();}); slashFX=[];
@@ -11736,7 +11774,26 @@ function onData(d,src){
       if(r.skin!==sk||r.team!==tm) rebuildRemoteModel(r,sk,tm);
       if(d.w!==undefined) setRemoteWeapon(r, d.w, d.kn||0);
       if((d.n&&(!r.named||r.name!==d.n)) || devCh){ r.named=true; setTag(r,d.n||r.name,tm,dv); }
-      r.dead=false; r.g.visible=true; r.tg.set(d.x,Math.max(0,d.y-1.7),d.z); r.ry=d.ry+Math.PI; r.crouch=!!d.cr;
+      r.dead=false; r.g.visible=true; r.ry=d.ry+Math.PI; r.crouch=!!d.cr;
+      const newMc=(typeof d.mc==='number')?d.mc:-1;
+      if(r.mechId!==undefined && r.mechId>=0 && r.mechId!==newMc && mechs[r.mechId] && mechs[r.mechId].remotePilot===r){
+        mechs[r.mechId].remotePilot=null;
+      }
+      r.mechId=newMc;
+      if(newMc>=0 && mechs[newMc]){
+        const rm=mechs[newMc];
+        if(!r.mechPos) r.mechPos=new THREE.Vector3();
+        if(!r.mechNormal) r.mechNormal=new THREE.Vector3(0,1,0);
+        r.mechPos.set(d.mx!==undefined?d.mx:d.x, d.my!==undefined?d.my:Math.max(0,d.y-1.7), d.mz!==undefined?d.mz:d.z);
+        r.mechNormal.set(d.mnx||0, d.mny!==undefined?d.mny:1, d.mnz||0).normalize();
+        r.mechYaw=d.ry||0; r.mechPitch=d.mp||0; r.mechWall=!!d.mw;
+        rm.remotePilot=r;
+        r.tg.copy(r.mechPos);
+        r.g.children.forEach(ch=>{ ch.visible=(ch===r.tag); });
+      } else {
+        r.tg.set(d.x, d.y-1.7, d.z);
+        r.g.children.forEach(ch=>{ ch.visible=true; });
+      }
     } else if(d.t==='timer' && mode==='guest'){
       selectedDuration=d.dur; timeLeft=d.left; teamScore[1]=d.s1||0; teamScore[2]=d.s2||0;
       if(d.inLobby && !inLobby){
@@ -11757,6 +11814,7 @@ function onData(d,src){
       const a=new THREE.Vector3(d.sx,d.sy,d.sz), b=new THREE.Vector3(d.ex,d.ey,d.ez);
       if(d.proj==='poop') spawnPoopProjectile(a,b); else if(d.proj==='nut') spawnNutProjectile(a,b); else tracer(a,b,0xffee55); playEnemyShot(15);
     } else if(d.t==='sam'){ spawnSamMissile(new THREE.Vector3(d.sx,d.sy,d.sz),new THREE.Vector3(d.dx,d.dy,d.dz),!!d.lock,false); playWeaponSound(6); }
+    else if(d.t==='webBridge'){ createWebBridge(new THREE.Vector3(d.ax,d.ay,d.az), new THREE.Vector3(d.bx,d.by,d.bz), d.tm||1); playWebShoot(true); }
     else if(d.t==='ufoHit'){ hitUFO(false); }
     else if(d.t==='destroyObj'){ const p=new THREE.Vector3(d.x,d.y,d.z); if(d.nx!==undefined) spawnSamHole(p,new THREE.Vector3(d.nx,d.ny,d.nz)); destroyObjectsAt(p, d.r||7.2, false); }
     else if(d.t==='gren'){ spawnGrenadeObj(new THREE.Vector3(d.x,d.y,d.z),new THREE.Vector3(d.vx,d.vy,d.vz),d.from,d.n,false); }
@@ -11768,7 +11826,7 @@ function onData(d,src){
       if(r){
         const dPos=r.g.position.clone(), dRot=r.g.rotation.y;
         playDeathBlya(); triggerKillAnim({model:r.g,pos:dPos,rotY:dRot,dir:dPos.clone().sub(P.pos).setY(0).normalize(),victimName:d.vname||r.name||'Игрок',skinIdx:r.skin||0,method:d.mt||'gun',isMine});
-        r.dead=true; r.g.visible=false;
+        if(r.mechId>=0 && mechs[r.mechId] && mechs[r.mechId].remotePilot===r){ mechs[r.mechId].remotePilot=null; } r.mechId=-1; r.dead=true; r.g.visible=false;
       }
       if(isMine){ P.kills++; saveProfileProgress(1,0,0); }
       if(d.ktm===1||d.ktm===2){ teamScore[d.ktm]++; updateTeamHud(); }
@@ -11784,7 +11842,7 @@ function dieBy(by,kname,ktm,method='gun'){
   addFeed((kname||'?')+' убил тебя','death'); $('deadTxt').textContent='Вас убил '+(kname||'?'); $('deadScr').style.display='flex';
   clearTimeout(respawnTimer); respawnTimer=setTimeout(respawn,3000);
 }
-function removeRemote(id){ const r=remotes.get(id); if(r){ scene.remove(r.g); remotes.delete(id); } if(inLobby) renderLobby(); }
+function removeRemote(id){ const r=remotes.get(id); if(r){ if(r.mechId>=0 && mechs[r.mechId] && mechs[r.mechId].remotePilot===r) mechs[r.mechId].remotePilot=null; scene.remove(r.g); remotes.delete(id); } if(inLobby) renderLobby(); }
 function openMqttChannel(chanId, url, seq, asHost, onReady, onFail){
   let ws;
   try{ ws=new WebSocket(url, 'mqtt'); }catch(_){ onFail(chanId); return; }
@@ -12186,7 +12244,7 @@ function updatePlayer(dt){
       if(len > 0.08 && m.detachTimer <= 0){
         const probeOrigin = m.pos.clone().addScaledVector(n, 1.25);
         const fwdRay = new THREE.Raycaster(probeOrigin, moveDir, 0.05, 2.35 + stepDist);
-        const fwdHits = fwdRay.intersectObjects(obstacles, false);
+        const fwdHits = fwdRay.intersectObjects(getNearObstacles(m.pos, 6.5), false);
         if(fwdHits.length){
           const h = fwdHits[0];
           const wn = getHitWorldNormal(h);
@@ -12216,7 +12274,7 @@ function updatePlayer(dt){
           const downOrigin = m.pos.clone().addScaledVector(n, 1.75);
           const downDir = n.clone().negate();
           const downRay = new THREE.Raycaster(downOrigin, downDir, 0.05, 3.65);
-          const downHits = downRay.intersectObjects(obstacles, false);
+          const downHits = downRay.intersectObjects(getNearObstacles(m.pos, 6.5), false);
           if(downHits.length){
             const h = downHits[0];
             const wn = getHitWorldNormal(h);
@@ -12232,7 +12290,7 @@ function updatePlayer(dt){
               const wrapOrigin = m.pos.clone().addScaledVector(n, -0.45).addScaledVector(moveDir, 0.35);
               const wrapDir = moveDir.clone().negate();
               const wrapRay = new THREE.Raycaster(wrapOrigin, wrapDir, 0.05, 2.2);
-              const wrapHits = wrapRay.intersectObjects(obstacles, false);
+              const wrapHits = wrapRay.intersectObjects(getNearObstacles(m.pos, 6.5), false);
               if(wrapHits.length){
                 const wh = wrapHits[0];
                 const wn = getHitWorldNormal(wh);
@@ -12403,7 +12461,10 @@ function netTick(dt){
       broadcast({t:'lobbyState', from:P.id, n:P.name, sk:P.skin, tm:P.team, ready:P.ready, dv:P.dev?1:0});
     } else {
       sendPosT=(netMode==='ntfy'?0.12:0.033);
-      broadcast({t:'pos',x:+P.pos.x.toFixed(2),y:+P.pos.y.toFixed(2),z:+P.pos.z.toFixed(2),ry:+P.yaw.toFixed(3),n:P.name,sk:P.skin,tm:P.team,w:P.wIdx,kn:P.knife,cr:P.crouching?1:0,dv:P.dev?1:0,from:P.id});
+      const _pm=P.mech;
+      const _pp={t:'pos',x:+P.pos.x.toFixed(2),y:+P.pos.y.toFixed(2),z:+P.pos.z.toFixed(2),ry:+P.yaw.toFixed(3),n:P.name,sk:P.skin,tm:P.team,w:P.wIdx,kn:P.knife,cr:P.crouching?1:0,dv:P.dev?1:0,mc:_pm?_pm.id:-1,from:P.id};
+      if(_pm){ _pp.mx=+_pm.pos.x.toFixed(2); _pp.my=+_pm.pos.y.toFixed(2); _pp.mz=+_pm.pos.z.toFixed(2); _pp.mnx=+_pm.surfaceNormal.x.toFixed(2); _pp.mny=+_pm.surfaceNormal.y.toFixed(2); _pp.mnz=+_pm.surfaceNormal.z.toFixed(2); _pp.mp=+P.pitch.toFixed(2); _pp.mw=_pm.wallAttached?1:0; }
+      broadcast(_pp);
     }
   }
   if(mode==='host'){ timerSyncT-=dt; if(timerSyncT<=0){ timerSyncT=1.0; broadcast({t:'timer',dur:selectedDuration,left:timeLeft,s1:teamScore[1],s2:teamScore[2],over:matchOver,inLobby}); } }
@@ -12572,6 +12633,8 @@ function setupControls(){
 }
 
 function startGame(m){
+  clearAllWebBridges();
+  if(destructibles.some(d=>d.broken) || mechs.some(mc=>mc.state!=='ready' || mc.pos.distanceToSquared(mc.homePos)>1)){ buildMap(selectedMap); }
   const nick=$('nickInput').value.trim(); if(nick) P.name=nick;
   saveProfileProgress(0,0,0);
   mode=m; running=true; matchOver=false; timeLeft=selectedDuration; teamScore[1]=0; teamScore[2]=0; lastTickSec=-1; P.ready=false;
@@ -12672,7 +12735,7 @@ function tick(){
   if(!inLobby && (tick._hudT=(tick._hudT||0)-dt)<=0){ tick._hudT=hudStep; updateHUD(); }
   if(renderer.shadowMap.enabled && !renderer.shadowMap.autoUpdate){
     _shadowFrame++;
-    const step=(gfxQuality==='med') ? (isTouch ? 10 : 8) : (isTouch ? 7 : 5);
+    const step=(gfxQuality==='med') ? 18 : 10;
     if(_shadowFrame % step === 0) renderer.shadowMap.needsUpdate = true;
   }
   if(muzzleLight && muzzleLight.intensity>0.01) muzzleLight.intensity=Math.max(0, muzzleLight.intensity - dt*42);
@@ -14505,7 +14568,7 @@ function tick(){
       worldSun.castShadow = false;
       scene.environment = null;
       renderer.toneMappingExposure = 0.94;
-      if (camera) { camera.far = 900; camera.updateProjectionMatrix(); }
+      if (camera) { camera.far = 280; camera.updateProjectionMatrix(); }
       if (atmoParticles) atmoParticles.visible = false;
       if (worldSun.shadow.map) { worldSun.shadow.map.dispose(); worldSun.shadow.map = null; }
       if (meadowMesh) meadowMesh.visible = false;
@@ -14517,7 +14580,7 @@ function tick(){
       worldSun.castShadow = false;
       scene.environment = null;
       renderer.toneMappingExposure = 0.92;
-      if (camera) { camera.far = 900; camera.updateProjectionMatrix(); }
+      if (camera) { camera.far = 280; camera.updateProjectionMatrix(); }
       if (atmoParticles) atmoParticles.visible = false;
       if (worldSun.shadow.map) { worldSun.shadow.map.dispose(); worldSun.shadow.map = null; }
       if (meadowMesh) meadowMesh.visible = false;
@@ -14529,13 +14592,28 @@ function tick(){
       worldSun.castShadow = false;
       scene.environment = null;
       renderer.toneMappingExposure = 0.90;
-      if (camera) { camera.far = 900; camera.updateProjectionMatrix(); }
+      if (camera) { camera.far = 280; camera.updateProjectionMatrix(); }
       if (atmoParticles) atmoParticles.visible = false;
       if (worldSun.shadow.map) { worldSun.shadow.map.dispose(); worldSun.shadow.map = null; }
       if (meadowMesh) meadowMesh.visible = false;
       if (Array.isArray(clouds)) clouds.forEach(c => { if (c) c.visible = true; });
     } else if (q === 'med') {
-      renderer.setPixelRatio(Math.min(devicePixelRatio || 1, isTouch ? 1.15 : 1.4));
+      renderer.setPixelRatio(Math.min(devicePixelRatio || 1, isTouch ? 1.0 : 1.25));
+      renderer.shadowMap.enabled = !isTouch;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.shadowMap.needsUpdate = !isTouch;
+      renderer.shadowMap.type = THREE.PCFShadowMap;
+      worldSun.castShadow = !isTouch;
+      worldSun.shadow.mapSize.setScalar(1024);
+      scene.environment = ensureUltraEnvMap();
+      renderer.toneMappingExposure = 0.88;
+      if (camera) { camera.far = 360; camera.updateProjectionMatrix(); }
+      if (atmoParticles) atmoParticles.visible = false;
+      if (worldSun.shadow.map) { worldSun.shadow.map.dispose(); worldSun.shadow.map = null; }
+      if (meadowMesh) meadowMesh.visible = false;
+      if (Array.isArray(clouds)) clouds.forEach(c => { if (c) c.visible = true; });
+    } else {
+      renderer.setPixelRatio(Math.min(devicePixelRatio || 1, isTouch ? 1.2 : 1.5));
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.autoUpdate = false;
       renderer.shadowMap.needsUpdate = true;
@@ -14543,23 +14621,8 @@ function tick(){
       worldSun.castShadow = true;
       worldSun.shadow.mapSize.setScalar(isTouch ? 1024 : 1536);
       scene.environment = ensureUltraEnvMap();
-      renderer.toneMappingExposure = 0.86;
-      if (camera) { camera.far = 900; camera.updateProjectionMatrix(); }
-      if (atmoParticles) atmoParticles.visible = true;
-      if (worldSun.shadow.map) { worldSun.shadow.map.dispose(); worldSun.shadow.map = null; }
-      if (Array.isArray(clouds)) clouds.forEach(c => { if (c) c.visible = true; });
-      try { addMeadow(); } catch(e) {}
-    } else {
-      renderer.setPixelRatio(Math.min(devicePixelRatio || 1, isTouch ? 1.4 : 1.85));
-      renderer.shadowMap.enabled = true;
-      renderer.shadowMap.autoUpdate = false;
-      renderer.shadowMap.needsUpdate = true;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-      worldSun.castShadow = true;
-      worldSun.shadow.mapSize.setScalar(isTouch ? 1536 : 2048);
-      scene.environment = ensureUltraEnvMap();
       renderer.toneMappingExposure = 0.88;
-      if (camera) { camera.far = 900; camera.updateProjectionMatrix(); }
+      if (camera) { camera.far = 480; camera.updateProjectionMatrix(); }
       if (atmoParticles) atmoParticles.visible = true;
       if (worldSun.shadow.map) { worldSun.shadow.map.dispose(); worldSun.shadow.map = null; }
       if (Array.isArray(clouds)) clouds.forEach(c => { if (c) c.visible = true; });
