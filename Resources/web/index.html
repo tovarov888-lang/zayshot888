@@ -11447,9 +11447,10 @@ let netWs=null, netRaceSockets=[], netPing=null, netOpenTimer=null, netJoinTimer
 let netChannels=new Map(); // chanId -> {id, kind:'mqtt'|'ntfy_ws'|'ntfy_sse', ws, es, ready:bool, hasPeer:bool, ping:timer, url}
 let netSeenMids=[], netSeenSet=new Set(), netMidCounter=0, netReconnTimer=null;
 const MQTT_BROKERS=[
-  'wss://mqtt.eclipseprojects.io/mqtt',    // Порт 443 (стабильно работает БЕЗ VPN и с VPN)
-  'wss://broker.emqx.io:8084/mqtt',        // Глобальный EMQX
+  'wss://broker.emqx.io:8084/mqtt',        // Глобальный EMQX (самый стабильный)
   'wss://broker.hivemq.com:8884/mqtt',     // Глобальный HiveMQ
+  'wss://broker-cn.emqx.io:8084/mqtt',     // Резервный EMQX (отлично работает без VPN)
+  'wss://mqtt.eclipseprojects.io/mqtt',    // Eclipse (порт 443)
   'wss://test.mosquitto.org:8081/mqtt'     // Mosquitto
 ];
 
@@ -11674,6 +11675,10 @@ function sendOnChannel(ch, str){
     if(ch.kind==='mqtt'){
       if(ch.ws && ch.ws.readyState===1) ch.ws.send(mqttPubPkt('zaytsy/v74/'+netRoom, str));
     } else if(ch.kind==='bc' && ch.bc){ try{ ch.bc.postMessage(str); }catch(_){} } else if(ch.kind==='ntfy_ws' || ch.kind==='ntfy_sse'){
+      const nowN=performance.now();
+      const isPos=str.indexOf('"t":"pos"')>0;
+      if(isPos && nowN-(ch._lastNtfyT||0)<420) return;
+      ch._lastNtfyT=nowN;
       fetch('https://ntfy.sh/zaytsy_v74_'+netRoom, {method:'POST', mode:'no-cors', body:str}).catch(()=>{});
     }
   }catch(_){}
@@ -11880,13 +11885,17 @@ function dieBy(by,kname,ktm,method='gun'){
 function removeRemote(id){ const r=remotes.get(id); if(r){ if(r.mechId>=0 && mechs[r.mechId] && mechs[r.mechId].remotePilot===r) mechs[r.mechId].remotePilot=null; scene.remove(r.g); remotes.delete(id); } if(inLobby) renderLobby(); }
 function openMqttChannel(chanId, url, seq, asHost, onReady, onFail){
   let ws;
-  try{ ws=new WebSocket(url, 'mqtt'); }catch(_){ onFail(chanId); return; }
+  try{ ws=new WebSocket(url, ['mqtt', 'mqttv3.1']); }catch(_){
+    try{ ws=new WebSocket(url, 'mqtt'); }catch(__){ onFail(chanId); return; }
+  }
   ws.binaryType='arraybuffer';
   const ch={id:chanId, kind:'mqtt', ws, es:null, ready:false, hasPeer:false, ping:null, url};
   netChannels.set(chanId, ch);
   let localBuf=new Uint8Array(0), failed=false;
+  const openTmo=setTimeout(()=>{ if(!ch.ready && !failed && seq===netSeq) fail(); }, 6500);
 
   const fail=()=>{
+    clearTimeout(openTmo);
     if(failed || seq!==netSeq) return;
     failed=true;
     const wasReady=ch.ready;
@@ -11912,7 +11921,8 @@ function openMqttChannel(chanId, url, seq, asHost, onReady, onFail){
 
     let off=0;
     while(off+2<=localBuf.length){
-      const type=localBuf[off]&0xF0;
+      const hdr=localBuf[off];
+      const type=hdr&0xF0;
       let mult=1, rem=0, pos=off+1, b=0, completeLen=false;
       while(pos<localBuf.length){
         b=localBuf[pos++];
@@ -11925,24 +11935,30 @@ function openMqttChannel(chanId, url, seq, asHost, onReady, onFail){
       off=pos+rem;
 
       if(type===0x20){ // CONNACK
+        clearTimeout(openTmo);
         if(!ch._connacked){
           ch._connacked=true;
           try{ ws.send(mqttSubPkt('zaytsy/v74/'+netRoom)); }catch(_){}
           ch.ping=setInterval(()=>{
             if(seq===netSeq && ch.ws && ch.ws.readyState===1) try{ ch.ws.send(new Uint8Array([0xC0,0x00])); }catch(_){}
           }, 12000);
-          setTimeout(()=>{ if(seq===netSeq && !ch.ready && netChannels.get(chanId)===ch){ ch.ready=true; onReady(ch); } }, 180);
+          setTimeout(()=>{ if(seq===netSeq && !ch.ready && netChannels.get(chanId)===ch){ ch.ready=true; onReady(ch); } }, 160);
         }
       } else if(type===0x90){ // SUBACK
+        clearTimeout(openTmo);
         if(!ch.ready){ ch.ready=true; onReady(ch); }
       } else if(type===0x30){ // PUBLISH
         if(body.length>=2){
           const tlen=(body[0]<<8)|body[1];
-          const payload=body.subarray(2+tlen);
-          try{
-            const msg=JSON.parse(new TextDecoder().decode(payload));
-            onData(msg, chanId);
-          }catch(_){}
+          const qos=(hdr>>1)&3;
+          const payOff=2+tlen+(qos>0?2:0);
+          if(payOff<body.length){
+            const payload=body.subarray(payOff);
+            try{
+              const msg=JSON.parse(new TextDecoder().decode(payload));
+              onData(msg, chanId);
+            }catch(_){}
+          }
         }
       }
     }
@@ -12159,7 +12175,7 @@ function startOnline(asHost, code){
     }, 1200);
     netJoinTimers.push(joinLoop);
 
-    // Общий таймаут входа гостя (18 сек — надёжно даже при медленном мобильном интернете или VPN)
+    // Общий таймаут входа гостя (25 сек — надёжно даже при медленном мобильном интернете или VPN)
     connectTimer=setTimeout(()=>{
       if(seq!==netSeq || running) return;
       if(!started && !hasLocalBc){
@@ -12168,7 +12184,7 @@ function startOnline(asHost, code){
         $('err').textContent='Комната '+netRoom+' не найдена. Проверь код у друга.';
       }
       destroyPeer(); if(!running) setMusicTrack('menu');
-    }, 18000);
+    }, 25000);
   }
 }
 
